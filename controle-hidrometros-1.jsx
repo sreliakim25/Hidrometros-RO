@@ -1075,7 +1075,14 @@ function MapView({ units, pins, onUpdate, selectedUnit, onSelectUnit, onAddPin, 
   const svgHostRef   = useRef(null);   // holds the injected SVG
   const svgElRef     = useRef(null);
   const [svgReady, setSvgReady]   = useState(false);
+  // tf = transformação lógica (atualiza a cada movimento do dedo/mouse).
+  // committed = última transformação "assentada": vira viewBox do SVG (vetor nítido,
+  // sem camada gigante na GPU). Entre os dois, só um CSS transform leve na camada do
+  // tamanho da tela. Antes o mapa inteiro era escalado até 12× via CSS, o que no
+  // celular estourava a memória de GPU e deixava a tela preta.
   const [tf, setTf]               = useState({ x: 0, y: 0, s: 1 });
+  const [committed, setCommitted] = useState({ x: 0, y: 0, s: 1 });
+  const [vp, setVp]               = useState({ w: 0, h: 0 }); // tamanho do viewport
   const [pinMode, setPinMode]     = useState(false);
   const [draftPin, setDraftPin]   = useState(null); // { x, y }
   const [selectedPin, setSelectedPin] = useState(null);
@@ -1105,8 +1112,9 @@ function MapView({ units, pins, onUpdate, selectedUnit, onSelectUnit, onAddPin, 
         if (w && h && !svgEl.getAttribute("viewBox"))
           svgEl.setAttribute("viewBox", `0 0 ${parseFloat(w)} ${parseFloat(h)}`);
         svgEl.style.width  = "100%";
-        svgEl.style.height = "auto";
+        svgEl.style.height = "100%";
         svgEl.style.display = "block";
+        svgEl.setAttribute("preserveAspectRatio", "none");
         svgEl.removeAttribute("width");
         svgEl.removeAttribute("height");
         ["g2055", "g13051"].forEach(id => {
@@ -1154,6 +1162,42 @@ function MapView({ units, pins, onUpdate, selectedUnit, onSelectUnit, onAddPin, 
     return () => cancelAnimationFrame(raf);
   }, [svgReady, unitBySvgId, pinMode]);
 
+  // ── Tamanho do viewport (o mapa ocupa a largura toda, como antes) ─────────
+  useEffect(() => {
+    const el = wrapperRef.current;
+    if (!el) return;
+    const read = () => setVp(v => (v.w === el.clientWidth && v.h === el.clientHeight)
+      ? v : { w: el.clientWidth, h: el.clientHeight });
+    read();
+    const ro = new ResizeObserver(read);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  // ── Assenta a transformação no viewBox quando o gesto para (ou se o zoom
+  //    intermediário ficar grande demais, para nunca ampliar bitmap demais) ──
+  useEffect(() => {
+    if (tf === committed) return;
+    const r = tf.s / committed.s;
+    if (r > 2.5 || r < 0.4) { setCommitted(tf); return; }
+    const id = setTimeout(() => setCommitted(tf), 140);
+    return () => clearTimeout(id);
+  }, [tf, committed]);
+
+  // unidades SVG por pixel CSS em zoom 1 (mapa preenche a largura do viewport)
+  const k = vp.w ? SVG_SIZE.w / vp.w : 1;
+  const viewBox = vp.w
+    ? `${-committed.x / committed.s * k} ${-committed.y / committed.s * k} ${vp.w / committed.s * k} ${vp.h / committed.s * k}`
+    : `0 0 ${SVG_SIZE.w} ${SVG_SIZE.h}`;
+
+  useEffect(() => {
+    if (svgReady && svgElRef.current) svgElRef.current.setAttribute("viewBox", viewBox);
+  }, [svgReady, viewBox]);
+
+  // transformação CSS residual entre o que está desenhado (committed) e o gesto atual (tf)
+  const r = tf.s / committed.s;
+  const liveTransform = `translate(${tf.x - committed.x * r}px, ${tf.y - committed.y * r}px) scale(${r})`;
+
   // ── Wheel zoom toward cursor ───────────────────────────────────────────────
   const handleWheel = useCallback((e) => {
     e.preventDefault();
@@ -1176,8 +1220,10 @@ function MapView({ units, pins, onUpdate, selectedUnit, onSelectUnit, onAddPin, 
   }, [handleWheel]);
 
   // ── Pointer drag pan ──────────────────────────────────────────────────────
+  // (toque é tratado pelos handlers de touch abaixo; tratar nos dois dobrava o pan
+  //  e brigava com a pinça)
   const onPointerDown = useCallback((e) => {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || e.pointerType === "touch") return;
     dragging.current  = true;
     didDrag.current   = false;
     lastPt.current    = { x: e.clientX, y: e.clientY };
@@ -1201,11 +1247,12 @@ function MapView({ units, pins, onUpdate, selectedUnit, onSelectUnit, onAddPin, 
 
   // ── Touch pinch-zoom + single-finger pan ──────────────────────────────────
   const onTouchStart = useCallback((e) => {
+    if (e.touches.length === 1) didDrag.current = false;
     lastTouches.current = Array.from(e.touches).map(t => ({ x: t.clientX, y: t.clientY }));
   }, []);
 
   const onTouchMove = useCallback((e) => {
-    e.preventDefault();
+    if (e.cancelable) e.preventDefault();
     const cur  = Array.from(e.touches).map(t => ({ x: t.clientX, y: t.clientY }));
     const prev = lastTouches.current;
     if (!prev?.length) { lastTouches.current = cur; return; }
@@ -1217,6 +1264,7 @@ function MapView({ units, pins, onUpdate, selectedUnit, onSelectUnit, onAddPin, 
       const pd = Math.hypot(prev[0].x - prev[1].x, prev[0].y - prev[1].y) || 1;
       const nd = Math.hypot(cur[0].x  - cur[1].x,  cur[0].y  - cur[1].y);
       const factor = nd / pd;
+      didDrag.current = true;
       const rect = wrapperRef.current.getBoundingClientRect();
       const cx = (cur[0].x + cur[1].x) / 2 - rect.left;
       const cy = (cur[0].y + cur[1].y) / 2 - rect.top;
@@ -1229,17 +1277,42 @@ function MapView({ units, pins, onUpdate, selectedUnit, onSelectUnit, onAddPin, 
     lastTouches.current = cur;
   }, []);
 
-  const onTouchEnd = useCallback(() => { lastTouches.current = null; }, []);
+  const onTouchEnd = useCallback((e) => {
+    // ao tirar um dedo da pinça, continua o pan com o dedo que ficou sem "pular"
+    lastTouches.current = e.touches.length
+      ? Array.from(e.touches).map(t => ({ x: t.clientX, y: t.clientY }))
+      : null;
+  }, []);
 
-  // Map client coords → SVG user coords (uses rendered rect, so CSS transform ok)
+  // listeners nativos não-passivos (no React o touchmove é passivo e o
+  // preventDefault é ignorado)
+  useEffect(() => {
+    const el = wrapperRef.current;
+    if (!el) return;
+    el.addEventListener("touchstart", onTouchStart, { passive: true });
+    el.addEventListener("touchmove",  onTouchMove,  { passive: false });
+    el.addEventListener("touchend",   onTouchEnd,   { passive: true });
+    el.addEventListener("touchcancel", onTouchEnd,  { passive: true });
+    return () => {
+      el.removeEventListener("touchstart", onTouchStart);
+      el.removeEventListener("touchmove",  onTouchMove);
+      el.removeEventListener("touchend",   onTouchEnd);
+      el.removeEventListener("touchcancel", onTouchEnd);
+    };
+  }, [onTouchStart, onTouchMove, onTouchEnd]);
+
+  // Map client coords → SVG user coords (a partir da transformação lógica atual)
+  const tfRef = useRef(tf);
+  tfRef.current = tf;
   const clientToSvg = useCallback((clientX, clientY) => {
-    const host = svgHostRef.current;
-    if (!host) return null;
-    const rect = host.getBoundingClientRect();
-    if (!rect.width || !rect.height) return null;
+    const el = wrapperRef.current;
+    if (!el || !el.clientWidth) return null;
+    const rect = el.getBoundingClientRect();
+    const t = tfRef.current;
+    const kk = SVG_SIZE.w / el.clientWidth;
     return {
-      x: (clientX - rect.left) / rect.width  * SVG_SIZE.w,
-      y: (clientY - rect.top)  / rect.height * SVG_SIZE.h,
+      x: (clientX - rect.left - el.clientLeft - t.x) / t.s * kk,
+      y: (clientY - rect.top  - el.clientTop  - t.y) / t.s * kk,
     };
   }, []);
 
@@ -1313,31 +1386,29 @@ function MapView({ units, pins, onUpdate, selectedUnit, onSelectUnit, onAddPin, 
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}
         onPointerLeave={onPointerUp}
-        onTouchStart={onTouchStart}
-        onTouchMove={onTouchMove}
-        onTouchEnd={onTouchEnd}
         onClick={handleClick}
       >
         <div
           ref={containerRef}
           style={{
             position: "absolute",
-            top: 0, left: 0,
-            width: "100%",
-            transform: `translate(${tf.x}px, ${tf.y}px) scale(${tf.s})`,
+            inset: 0,
+            transform: liveTransform,
             transformOrigin: "0 0",
             willChange: "transform",
             userSelect: "none",
+            WebkitUserSelect: "none",
           }}
         >
           {/* Injected map SVG */}
-          <div ref={svgHostRef} style={{ width: "100%" }} />
+          <div ref={svgHostRef} style={{ position: "absolute", inset: 0 }} />
 
           {/* Overlay: quadra outlines + labels + pins (shares SVG coord system) */}
           {svgReady && (
             <svg
-              viewBox={`0 0 ${SVG_SIZE.w} ${SVG_SIZE.h}`}
-              style={{ position: "absolute", top: 0, left: 0, width: "100%", height: "auto", pointerEvents: "none" }}
+              viewBox={viewBox}
+              preserveAspectRatio="none"
+              style={{ position: "absolute", inset: 0, width: "100%", height: "100%", pointerEvents: "none" }}
             >
               {showQuadras && Object.entries(QUADRA_BORDERS).map(([q, segs]) => (
                 <g key={q} stroke="#232323" strokeWidth="1.1" strokeLinecap="round" opacity="0.95">
@@ -2201,6 +2272,8 @@ function GlobalStyle() {
         .view-switch::-webkit-scrollbar { display: none; }
         /* Filtros: uma coluna */
         .filter-row { flex-direction: column; }
+        /* iPhone dá zoom automático ao focar campo com fonte < 16px e o popup "vaza" da tela */
+        input, select, textarea { font-size: 16px !important; }
       }
       @media print {
         .no-print { display: none !important; }
@@ -2471,13 +2544,13 @@ const styles = {
   mapResetBtn:  { fontSize: 11.5, fontWeight: 600, padding: "5px 10px", borderRadius: 6, border: "1px solid #DAD5C5", background: "#FFFFFF", color: "#6B6862", cursor: "pointer" },
   mapViewport:  { position: "relative", margin: "0 16px", height: "calc(100vh - 320px)", minHeight: 400, overflow: "hidden", borderRadius: 8, border: "1px solid #E7E3D6", background: "#F0EFE7", touchAction: "none" },
 
-  modalBackdrop:{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.45)", display: "flex", alignItems: "flex-end", justifyContent: "center", zIndex: 100, padding: "12px max(12px, env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left))" },
-  modalBackdropTop:{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.45)", display: "flex", alignItems: "flex-start", justifyContent: "center", zIndex: 100, padding: "8vh max(12px, env(safe-area-inset-right)) 12px max(12px, env(safe-area-inset-left))" },
-  lotDetailCard:{ background: "#FFFFFF", borderRadius: 12, width: "100%", maxWidth: 440, maxHeight: "82vh", overflowY: "auto", boxShadow: "0 12px 40px rgba(0,0,0,0.35)" },
+  modalBackdrop:{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.45)", display: "flex", alignItems: "flex-end", justifyContent: "center", zIndex: 100, overscrollBehavior: "contain", padding: "max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left))" },
+  modalBackdropTop:{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.45)", display: "flex", alignItems: "flex-start", justifyContent: "center", zIndex: 100, overscrollBehavior: "contain", padding: "max(16px, calc(env(safe-area-inset-top) + 12px)) max(12px, env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left))" },
+  lotDetailCard:{ background: "#FFFFFF", borderRadius: 12, width: "100%", maxWidth: 440, maxHeight: "100%", overflowY: "auto", overscrollBehavior: "contain", boxShadow: "0 12px 40px rgba(0,0,0,0.35)" },
   lotStatusBadge:{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12.5, fontWeight: 700, padding: "6px 12px", borderRadius: 20, borderWidth: 1, borderStyle: "solid", marginBottom: 10 },
   readOnlyNote: { display: "flex", alignItems: "center", gap: 5, fontSize: 11.5, fontWeight: 600, color: "#6B6862", background: "#F0EFE7", borderRadius: 6, padding: "5px 10px", margin: "0 0 10px" },
-  modalCard:    { background: "#FFFFFF", borderRadius: 14, width: "100%", maxWidth: 440, maxHeight: "calc(100dvh - 24px)", overflowY: "auto", boxShadow: "0 12px 40px rgba(0,0,0,0.35)" },
-  pinDetailCard:{ background: "#FFFFFF", borderRadius: 14, width: "100%", maxWidth: 440, maxHeight: "calc(100dvh - 24px)", overflowY: "auto", boxShadow: "0 12px 40px rgba(0,0,0,0.35)" },
+  modalCard:    { background: "#FFFFFF", borderRadius: 14, width: "100%", maxWidth: 440, maxHeight: "100%", overflowY: "auto", overscrollBehavior: "contain", boxShadow: "0 12px 40px rgba(0,0,0,0.35)" },
+  pinDetailCard:{ background: "#FFFFFF", borderRadius: 14, width: "100%", maxWidth: 440, maxHeight: "100%", overflowY: "auto", overscrollBehavior: "contain", boxShadow: "0 12px 40px rgba(0,0,0,0.35)" },
   modalHeader:  { display: "flex", justifyContent: "space-between", alignItems: "center", padding: "14px 16px 10px", borderBottom: "1px solid #E7E3D6" },
   modalTitle:   { fontFamily: "'Poppins', sans-serif", fontWeight: 700, fontSize: 14, color: "#232323" },
   modalSubtitle:{ fontFamily: "'Inter', sans-serif", fontWeight: 500, fontSize: 12, color: "#6B6862" },
